@@ -1,0 +1,113 @@
+name: DevSecOps CI/CD Pipeline
+
+on:
+  push:
+    branches: [ "main" ]
+  pull_request:
+    branches: [ "main" ]
+
+jobs:
+  secret-scan:
+    name: Secret Scanning (Gitleaks)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Run Gitleaks
+        uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        # Note: By default, this will fail the build if secrets are found
+
+  iac-scan:
+    name: IaC Scanning (tfsec)
+    runs-on: ubuntu-latest
+    needs: secret-scan # Run after secret scanning
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Run tfsec
+        uses: aquasecurity/tfsec-pr-commenter-action@v1.2.0
+        with:
+          working_directory: ./terraform
+          tfsec_args: --soft-fail # Set to soft-fail for demonstration, remove to block pipeline
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+          
+      - name: Run tfsec for HTML report
+        uses: aquasecurity/tfsec-action@v1.0.3
+        with:
+          working_directory: ./terraform
+          format: html
+          additional_args: --out tfsec-report.html
+        continue-on-error: true # Continue so we can upload the artifact even if it finds issues
+
+      - name: Upload tfsec HTML report
+        uses: actions/upload-artifact@v4
+        with:
+          name: tfsec-html-report
+          path: ./terraform/tfsec-report.html
+
+  image-scan:
+    name: Container Image Scanning (Trivy)
+    runs-on: ubuntu-latest
+    needs: iac-scan # Run after IaC scanning
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Build an image from Dockerfile
+        run: |
+          docker build -t vulnerable-app:${{ github.sha }} ./app
+
+      - name: Run Trivy vulnerability scanner
+        uses: aquasecurity/trivy-action@master
+        with:
+          image-ref: 'vulnerable-app:${{ github.sha }}'
+          format: 'table'
+          exit-code: '1' # Block pipeline on issues
+          ignore-unfixed: true
+          vuln-type: 'os,library'
+          severity: 'CRITICAL,HIGH'
+        continue-on-error: true # Continuing for demo purposes to generate the report
+
+      - name: Generate Trivy HTML report
+        uses: aquasecurity/trivy-action@master
+        with:
+          image-ref: 'vulnerable-app:${{ github.sha }}'
+          format: 'template'
+          template: '@/contrib/html.tpl'
+          output: 'trivy-report.html'
+          exit-code: '0'
+          severity: 'CRITICAL,HIGH'
+
+      - name: Upload Trivy HTML report
+        uses: actions/upload-artifact@v4
+        with:
+          name: trivy-html-report
+          path: trivy-report.html
+
+  notify:
+    name: Notify Slack/Teams
+    runs-on: ubuntu-latest
+    needs: [secret-scan, iac-scan, image-scan]
+    if: always() # Always run to report status
+    steps:
+      - name: Send notification
+        # This is a placeholder for a Slack/Teams notification step.
+        # To use real Slack notifications, uncomment the block below and set SLACK_WEBHOOK_URL secret.
+        run: |
+          echo "Pipeline completed with status: ${{ job.status }}"
+          echo "Configure SLACK_WEBHOOK_URL in repository secrets to enable real notifications."
+
+      # Example Slack Notification (Requires SLACK_WEBHOOK_URL secret)
+      # - name: Slack Notification
+      #   uses: rtCamp/action-slack-notify@v2
+      #   env:
+      #     SLACK_WEBHOOK: ${{ secrets.SLACK_WEBHOOK_URL }}
+      #     SLACK_COLOR: ${{ job.status == 'success' && 'good' || 'danger' }}
+      #     SLACK_MESSAGE: "DevSecOps Pipeline Execution Completed."
+      #     SLACK_TITLE: CI/CD Pipeline Status
